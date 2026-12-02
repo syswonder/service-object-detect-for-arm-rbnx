@@ -1,0 +1,25 @@
+manifestVersion: 1
+package:
+  name: robonix.service.object_detect_for_arm
+  version: 0.2.0
+  description: Arm-oriented target detection and calibrated base-frame localization
+    from camera primitives.
+  tags:
+  - service
+  - manipulation
+  - arm
+  - perception
+  maintainers:
+  - Chenyantt <101006730+Chenyantt@users.noreply.github.com>
+  license: MIT
+build: bash scripts/build.sh
+start: bash scripts/start.sh
+capabilities:
+- name: robonix/service/perception/object_detect_for_arm/detect
+  path: capabilities/detect.pick.v1.toml
+  transport: mcp
+- name: robonix/service/perception/object_detect_for_arm/verify
+  path: capabilities/verify.v2.toml
+  transport: mcp
+depends:
+- name: robonix/primitive/camera/calibrated_snapshot
