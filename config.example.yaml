@@ -9,4 +9,9 @@ config:
   min_confidence: 0.5
   yolo_model_path: ''
   yolo_class_aliases_json: '{}'
+  # YOLO only: multiple of 32; match exported ONNX input/training resolution.
+  yolo_imgsz: 1024
+  yolo_iou: 0.45
+  # [] for full image, otherwise ORIGINAL-image [x0,y0,x1,y1]; restored before calibration.
+  yolo_roi_px: []
   selection: unique

@@ -42,3 +42,11 @@ VLM 使用环境变量 VLM_BASE_URL、VLM_API_KEY、VLM_MODEL，图像会发送�
 - `robonix/service/perception/object_detect_for_arm/verify`（MCP）
 
 新增复合 JSON 契约仍是本地草案；登记社区前应与核心统一接口版本。相同 pick 命名空间的不同实现不应在同一部署中混用。
+
+## 可切换的 YOLO / VLM 后端
+
+`backend: vlm` 沿用原来的 VLM、提示词和 `.env`；不会加载 YOLO 模型或应用 `yolo_roi_px`。`backend: yolo` 按 `yolo_model_path` 加载模型。ONNX 模型使用可选 CPU ONNX Runtime（`requirements-yolo-onnx.txt`），`.pt` 等模型使用可选 Ultralytics（`requirements-yolo.txt`）。不自动下载权重，也不因失败切换后端。ONNX 支持包含 names/task 元数据、未内置 NMS 的 Ultralytics OBB 导出；不支持的布局会报错。
+
+部署可配置 `yolo_imgsz: 1024`、`yolo_iou: 0.45`、`yolo_roi_px: [x0,y0,x1,y1]`。ROI 使用原图像素，空列表表示全图。预测框在返回标准 detection 前会加回 ROI 偏移；下游标定和 pick 接口不变。不能把裁剪局部像素直接送入标定。
+
+换模型只需更换权重路径、匹配输入尺寸和类别别名；类别或相机坐标不写在通用服务代码里。中文描述通过 `yolo_class_aliases_json` 映射到模型英文类别名。多实例用 `selection` 明确配置；`unique` 遇到两个同类会拒绝，`rightmost/leftmost/largest/highest_confidence` 会确定性选择一个。

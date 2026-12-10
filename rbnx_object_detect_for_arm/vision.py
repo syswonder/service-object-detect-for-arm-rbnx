@@ -75,10 +75,15 @@ class Camera:
                 "INVALID_OBSERVATION: camera capture timestamp is unavailable"
             )
         wall_age = time.time() - stamp
-        if wall_age < -self.clock_skew:
+        source_uncertainty = data.get("timestamp_uncertainty_s", 0.)
+        if (isinstance(source_uncertainty, bool) or not isinstance(source_uncertainty, (float,int))
+                or not np.isfinite(source_uncertainty) or not 0 <= source_uncertainty <= 1):
+            raise ValueError("INVALID_OBSERVATION: invalid capture clock uncertainty")
+        uncertainty = max(self.clock_skew, source_uncertainty)
+        if wall_age < -uncertainty:
             raise ValueError(
                 f"CAMERA_CLOCK_SKEW: capture timestamp is {-wall_age:.3f} s ahead of "
-                f"the consumer clock (allowed {self.clock_skew:.3f} s)"
+                f"the consumer clock (allowed {uncertainty:.3f} s)"
             )
         if wall_age > self.max_age:
             raise ValueError("STALE_OBSERVATION: camera capture timestamp is stale")
@@ -88,7 +93,7 @@ class Camera:
             frame_id=data["frame_id"],
             camera_key=data["camera_key"],
             captured_at=stamp,
-            capture_time_uncertainty_s=self.clock_skew,
+            capture_time_uncertainty_s=uncertainty,
         )
         if require_3d:
             frame["rgbd"] = validate_rgbd(data, frame, calibration)
@@ -291,6 +296,23 @@ class VlmDetector:
 class YoloDetector:
     def __init__(self, config):
         self.config, self.model = config, None
+        self.imgsz = config.get("yolo_imgsz", 1024)
+        self.iou = config.get("yolo_iou", .45)
+        if type(self.imgsz) is not int or not 32 <= self.imgsz <= 4096 or self.imgsz % 32:
+            raise ValueError("yolo_imgsz must be a multiple of 32 in 32..4096")
+        if isinstance(self.iou, bool) or not isinstance(self.iou, (float,int)) or not 0 < self.iou <= 1:
+            raise ValueError("yolo_iou must be in (0,1]")
+        self.aliases = json.loads(config.get("yolo_class_aliases_json", "{}"))
+        if not isinstance(self.aliases, dict) or any(
+            not isinstance(k, str) or not k or not (
+                isinstance(v, str) and bool(v) or isinstance(v, list) and bool(v)
+                and all(isinstance(item, str) and bool(item) for item in v)
+            ) for k,v in self.aliases.items()
+        ):
+            raise ValueError("yolo_class_aliases_json must map descriptions to class names or nonempty name lists")
+        self.roi = config.get("yolo_roi_px", [])
+        if not isinstance(self.roi, list) or (self.roi and (len(self.roi) != 4 or any(type(v) is not int for v in self.roi))):
+            raise ValueError("yolo_roi_px must be [] or integer [x0,y0,x1,y1]")
 
     def detect(self, frame, description):
         weights = Path(self.config["yolo_model_path"]).expanduser()
@@ -298,6 +320,27 @@ class YoloDetector:
             raise ValueError(
                 "YOLO 后端需要本地 YOLO-OBB 权重 yolo_model_path；不自动下载或退回其他后端"
             )
+        image = frame["image"]
+        height, width = image.shape[:2]
+        x0, y0, x1, y1 = self.roi or [0,0,width,height]
+        if not 0 <= x0 < x1 <= width or not 0 <= y0 < y1 <= height:
+            raise ValueError("yolo_roi_px exceeds original frame")
+        image = image[y0:y1,x0:x1]
+        wanted = self.aliases.get(description, description)
+        wanted = [wanted] if isinstance(wanted, str) else wanted
+        if weights.suffix.lower() == ".onnx":
+            if self.model is None:
+                from .yolo_onnx import OnnxObb
+                self.model = OnnxObb(weights, self.imgsz, self.iou)
+            candidates = []
+            for item in self.model.predict(image, self.config["min_confidence"]):
+                if item["label"] not in wanted:
+                    continue
+                corners = np.asarray(item["top_corners_px"]) + [x0,y0]
+                if (corners < 0).any() or (corners[:,0] >= width).any() or (corners[:,1] >= height).any():
+                    continue
+                candidates.append({**item,"found":True,"top_corners_px":corners.tolist(),"backend":"yolo","model":str(weights)})
+            return choose_detection(candidates, self.config.get("selection", "unique"))
         if self.model is None:
             try:
                 from ultralytics import YOLO
@@ -306,11 +349,10 @@ class YoloDetector:
                     "本技能环境未安装 ultralytics，请按 README 安装可选 YOLO 依赖"
                 ) from error
             self.model = YOLO(str(weights))
-        aliases = json.loads(self.config.get("yolo_class_aliases_json", "{}"))
-        wanted = aliases.get(description, description)
+        wanted = self.aliases.get(description, description)
         wanted = [wanted] if isinstance(wanted, str) else wanted
         result = self.model.predict(
-            frame["image"], conf=self.config["min_confidence"], verbose=False
+            image, conf=self.config["min_confidence"], imgsz=self.imgsz, iou=self.iou, verbose=False
         )[0]
         if result.obb is None:
             candidates = []
@@ -327,7 +369,7 @@ class YoloDetector:
                             label=label,
                             confidence=float(score),
                             grasp_geometry="bbox",
-                            bbox_xyxy=box.tolist(),
+                            bbox_xyxy=(box + np.array([x0,y0,x0,y0])).tolist(),
                             backend="yolo",
                             model=str(weights),
                         )
@@ -346,7 +388,7 @@ class YoloDetector:
                         found=True,
                         label=label,
                         confidence=float(score),
-                        top_corners_px=corners.tolist(),
+                        top_corners_px=(corners + np.array([x0,y0])).tolist(),
                         backend="yolo",
                         model=str(weights),
                     )

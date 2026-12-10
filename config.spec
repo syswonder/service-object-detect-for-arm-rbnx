@@ -18,6 +18,11 @@ config:
   yolo_model_path: ''
   # 目标描述到模型类别的 JSON 对象字符串。
   yolo_class_aliases_json: '{}'
+  # YOLO only: multiple of 32; match exported ONNX input/training resolution.
+  yolo_imgsz: 1024
+  yolo_iou: 0.45
+  # [] for full image, otherwise ORIGINAL-image [x0,y0,x1,y1]; restored before calibration.
+  yolo_roi_px: []
   # unique / leftmost / rightmost / largest / highest_confidence。
   selection: unique
   # 可选：color_targets 是 aliases / hsv 阈值列表；vlm_bbox_only=true 强制只输出框。
