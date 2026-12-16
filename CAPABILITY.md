@@ -1,32 +1,16 @@
-# 通用目标检测服务
+# robonix.service.object_detect_for_arm
 
-从已标定相机原语获取新帧，用 VLM / YOLO-OBB / 普通检测框定位目标；RGB-D 可输出基座系三维位置。
+从同一新鲜帧提取目标，输出带时间、相机、分辨率和标定版本的观测，以及有唯一 ID 的检测列表。支持 VLM、YOLO 和按部署阈值分割的颜色后端。
 
-通过本包 config 绑定 provider；不得调用厂商 SDK 或猜测缺失模型/标定。
+MCP 服务契约前缀：`robonix/service/perception/object_detect/`，版本 2。直接传递 IDL 字段，不使用 request_json。公共结果字段 ok、error_code、message；ok 表示调用成功，不代替运动完成证据。
 
-## robonix/service/perception/object_detect_for_arm/detect
+| 方法 | 请求和结果 |
+|---|---|
+| `detect_object` | [DetectObject.srv](capabilities/lib/object_observation/srv/DetectObject.srv) |
+| `verify` | [Verify.srv](capabilities/lib/object_observation/srv/Verify.srv) |
 
-输入输出封装在 request_json / result_json（inspect/stop 无输入）。失败时 ok=false，message 返回具体原因。
-## robonix/service/perception/object_detect_for_arm/verify
+detect_object 输入 object_name、calibration、require_3d、not_before（Unix 秒）。返回 observation 及 detections；二维没有深度不等于定位到 Z=0。像素点按 x,y 展平，矩阵按行展平。bbox 是轴对齐框；flat_top 是四角；side_pair 是两点。orientation_ambiguous 表示不应把图像短边当作确定方向。verify 依据 tool_pose 与工具内偏移校验持物。
 
-输入输出封装在 request_json / result_json（inspect/stop 无输入）。失败时 ok=false，message 返回具体原因。
+通过 `camera_provider_id` 绑定相机。默认 `camera_protocol: standard` 消费 `robonix/primitive/camera/capture`（MCP）。参考实现：[Orbbec USB](https://github.com/syswonder/robot-dobot-nova2/tree/main/primitives/orbbec_camera)。平面部署也可用 `snapshot`（MCP camera/snapshot）、`snapshot_grpc`（gRPC camera/snapshot）或 `ros2`（camera/rgb），三者需配置 `optical_frame_id` 和与标定一致的 `camera_revision`。仅支持已校正图像；RGB-D 要求同一采集时刻的配准深度及外参。
 
-VLM 使用环境变量 VLM_BASE_URL、VLM_API_KEY、VLM_MODEL，图像会发送到所配端点。YOLO 需自备权重并安装 requirements-yolo.txt，不自动下载模型或切换后端。普通框只提供中心，不声称检测出了短轴。
-
-完整字段、单位和运行条件见 README.md 与 config.spec。
-
-## detect 输入与输出
-
-输入为 `request_json`，例如：
-
-```json
-{"object_description":"绿色积木","calibration":"default","require_3d":false,"not_before":0}
-```
-
-`not_before` 为 Unix 秒，要求采集时间的保守下界不早于此值；0 表示只要求新鲜帧。`calibration` 对应 workcell.calibrations 的名字。三维模式要求 RGB-D 标定、已配准深度；腕部模式还要求同曝光时刻的 T_base_tool。
-
-成功返回 `schema_version`、`observation` 和 `detection`。observation 含 observation_id、frame_id、camera_provider_id、camera_key、calibration_id、capture_stamp、capture_time_uncertainty_s、image_size 和 depth_valid；三维还含 rgbd 与 T_base_camera。detection 含置信度、bbox_xyxy 和 flat_top/side_pair/bbox 几何；三维包含 position_base_m、position_frame_id。没有可靠目标则失败，不虚构坐标。
-
-## verify 输入与输出
-
-同样使用 request_json，含 object_description、calibration；RGB-D 验证还需 expected_position_m（三维基座坐标，米），可选 tolerance_m（默认 0.04 m）。平面验证需要 VLM；三维验证重新检测并比较目标位置。返回 verified 和具体视觉/位置证据；这不能替代夹爪/手的持物反馈。
+兼容入口 object_detect_for_arm/detect 仅供旧调用方读取，不用于新版技能。

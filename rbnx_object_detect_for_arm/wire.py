@@ -1,4 +1,4 @@
-"""Atlas RPC binding used by the trial. Contract IDs are fixed; instance IDs are configured."""
+"""Atlas RPC binding for manipulation. Contract IDs are fixed; instance IDs are configured."""
 
 from __future__ import annotations
 
@@ -16,14 +16,10 @@ import yaml
 
 
 PREFIX = {
-    "arm": "robonix/primitive/arm",
-    "gripper": "robonix/primitive/gripper",
-    "hand": "robonix/primitive/hand",
-    "description": "robonix/primitive/robot_description",
     "camera": "robonix/primitive/camera",
-    "detector": "robonix/service/perception/object_detect_for_arm",
-    "planner": "robonix/service/grasp_planning",
-    "motion": "robonix/service/arm_manipulation",
+    "detector": "robonix/service/perception/object_detect",
+    "planner": "robonix/service/perception/grasp_pose",
+    "motion": "robonix/service/manipulation",
 }
 
 
@@ -43,9 +39,32 @@ class AtlasClient:
     def __init__(self, provider, bindings):
         self.provider = provider
         self.bindings = bindings
-        self.hand_stream = None
         self.topic_lock = threading.Lock()
         self.topic_streams = {}
+
+    def grpc_snapshot(self):
+        import grpc
+        from camera_pb2 import GetCameraImage_Request, GetCameraImage_Response
+        from google.protobuf.json_format import MessageToDict
+
+        contract = PREFIX["camera"] + "/snapshot"
+        target = self.bindings["camera"]
+        ATLAS.find_unique_capability(contract_id=contract, provider_id=target, transport="grpc")
+        edge = ATLAS.connect_capability(consumer_id=self.provider.id, provider_id=target,
+                                        contract_id=contract, transport="grpc")
+        try:
+            with grpc.insecure_channel(edge.endpoint, options=[
+                ("grpc.max_receive_message_length", 33_000_000)
+            ]) as channel:
+                rpc = channel.unary_unary(
+                    "/robonix.contracts.RobonixPrimitiveCameraSnapshot/GetCameraImage",
+                    request_serializer=GetCameraImage_Request.SerializeToString,
+                    response_deserializer=GetCameraImage_Response.FromString)
+                image = rpc(GetCameraImage_Request(), timeout=5).image
+                return MessageToDict(image, preserving_proto_field_name=True,
+                                     always_print_fields_with_no_presence=True)
+        finally:
+            edge.close()
 
     def topic_snapshot(self, group, method, message_type):
         key = (group, method)
@@ -90,74 +109,13 @@ class AtlasClient:
             raise ValueError("STALE_FEEDBACK: standard device topic is stale")
         return cache["message"]
 
-    def hand_state(self):
-        """Read the existing standard ROS hand stream without redefining it as RPC."""
-        if self.hand_stream is None:
-            with self.topic_lock:
-                if self.hand_stream is None:
-                    contract = f"{PREFIX['hand']}/state_joint"
-                    cap = ATLAS.find_unique_capability(
-                        contract_id=contract,
-                        provider_id=self.bindings["hand"],
-                        transport="ros2",
-                    )
-                    edge = self.provider.connect_capability(cap, contract, "ros2")
-                    cache = {"stamp": 0.0, "joints": [], "moving": True}
-
-                    def on_state(message):
-                        now = time.time()
-                        measured = [
-                            {"name": item.name, "value": float(item.value)}
-                            for item in message.joints
-                        ]
-                        previous = {
-                            item["name"]: item["value"] for item in cache["joints"]
-                        }
-                        dt = now - cache["stamp"]
-                        moving = (
-                            not previous
-                            or dt <= 0
-                            or any(
-                                abs(item["value"] - previous.get(item["name"], 10)) / dt
-                                > 0.03
-                                for item in measured
-                            )
-                        )
-                        cache.update(stamp=now, joints=measured, moving=moving)
-
-                    try:
-                        sub = self.provider.create_subscription(
-                            contract,
-                            topic=edge.endpoint,
-                            msg_type="hand/msg/JointState",
-                            callback=on_state,
-                            qos="best_effort",
-                            declare=False,
-                        )
-                    except Exception:
-                        edge.close()
-                        raise
-                    self.hand_stream = (cache, edge, sub)
-        cache = self.hand_stream[0]
-        deadline = time.monotonic() + 2
-        while not cache["stamp"] and time.monotonic() < deadline:
-            time.sleep(0.02)
-        return {
-            "joints": list(cache["joints"]),
-            "moving": cache["moving"],
-            "faults": [],
-            "sampled_at_unix_s": cache["stamp"],
-        }
-
     def close(self):
         for _, edge, _ in self.topic_streams.values():
             edge.close()
         self.topic_streams.clear()
-        if self.hand_stream:
-            self.hand_stream[1].close()
-            self.hand_stream = None
 
     async def _call(self, group, method, arguments):
+        method = {("detector", "detect"): "detect_object", ("planner", "plan"): "grasp_request"}.get((group, method), method)
         target = self.bindings[group]
         contract = f"{PREFIX[group]}/{method}"
         cap = ATLAS.find_unique_capability(
@@ -189,7 +147,7 @@ class AtlasClient:
                         item.text for item in reply.content if hasattr(item, "text")
                     )
                 )
-            if not response["ok"]:
+            if not response.get("ok", True):
                 # Preserve machine-readable semantic codes across service hops.
                 raise ValueError(response["message"])
             return (

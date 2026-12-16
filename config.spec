@@ -1,6 +1,10 @@
 # 人可读配置说明；运行时由本包校验。所有路径属于部署。
 config:
-  # 提供 calibrated_snapshot 的相机实例 ID；三维还需 rgbd_snapshot。
+  # standard: camera/capture; planar RGB only: snapshot_grpc / snapshot / ros2.
+  camera_protocol: standard
+  # snapshot_grpc/snapshot/ros2: bind rectified image frame and deployment calibration revision.
+  optical_frame_id: ""
+  camera_revision: ""
   camera_provider_id: scene_camera
   # 部署工位 YAML，必须由机器人部署提供；相对部署根目录解析。
   workcell_path: config/manipulation/workcell.yaml

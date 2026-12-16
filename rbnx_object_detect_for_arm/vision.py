@@ -14,6 +14,7 @@ import requests
 
 from .geometry import ordered_rectangle, pixel_pair, detection_features
 from .rgbd import validate_rgbd
+from .images import calibrated_image, color_pixels, timestamp
 
 
 class Camera:
@@ -32,8 +33,31 @@ class Camera:
 
     def capture(self, calibration, require_3d=False):
         started = time.monotonic()
-        method = "rgbd_snapshot" if require_3d else "calibrated_snapshot"
-        data = self.primitives.call("camera", method)
+        protocol = getattr(self.primitives, "camera_protocol", "standard")
+        if protocol in ("snapshot", "snapshot_grpc", "ros2"):
+            if require_3d:
+                raise ValueError("MISSING_CAPABILITY: RGB-D requires registered camera/capture")
+            source = self.primitives
+            if protocol == "snapshot":
+                raw = source.call("camera", "snapshot")["image"]
+            elif protocol == "snapshot_grpc":
+                raw = source.grpc_snapshot()
+            else:
+                raw = source.topic_snapshot("camera", "rgb", "sensor_msgs/msg/Image")
+            if not source.optical_frame_id or raw["header"]["frame_id"] != source.optical_frame_id:
+                raise ValueError("FRAME_MISMATCH: unexpected optical frame")
+            captured = timestamp(raw["header"])
+            data = dict(frame_id=str(captured), captured_at_unix_s=captured,
+                        age_s=max(0., time.time()-captured), timestamp_uncertainty_s=0.,
+                        camera_key=source.camera_revision, image=color_pixels(raw))
+        elif protocol == "standard":
+            sample = self.primitives.call("camera", "capture", require_depth=require_3d)
+            data = calibrated_image(sample, require_3d)
+            optical = getattr(self.primitives, "optical_frame_id", "")
+            if isinstance(optical, str) and optical and sample["images"]["rgb"]["header"]["frame_id"] != optical:
+                raise ValueError("FRAME_MISMATCH: unexpected optical frame")
+        else:
+            raise ValueError("INVALID_CONFIG: unsupported camera protocol")
         # Validate the actual frame, not metadata from a separate state query.
         age = data.get("age_s")
         if (
@@ -44,22 +68,9 @@ class Camera:
             or age + time.monotonic() - started > self.max_age
         ):
             raise ValueError("相机画面已过期或时间信息无效")
-        if data.get("camera_key") != calibration["camera_key"]:
+        if not data.get("camera_key") or data["camera_key"] != calibration.get("camera_key", calibration.get("revision")):
             raise ValueError("相机模式与标定不一致")
-        if data.get("mime_type") != "image/jpeg":
-            raise ValueError("相机原语必须返回 JPEG 图像")
-        encoded = data.get("jpeg_base64", "")
-        if not isinstance(encoded, str) or len(encoded) > 14000000:
-            raise ValueError("相机图像数据长度无效")
-        try:
-            jpeg = base64.b64decode(encoded, validate=True)
-        except (ValueError, TypeError) as error:
-            raise ValueError("相机 JPEG 编码无效") from error
-        image = (
-            cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
-            if jpeg
-            else None
-        )
+        image = data.get("image")
         if (
             image is None
             or [image.shape[1], image.shape[0]] != calibration["image_size"]
@@ -89,7 +100,6 @@ class Camera:
             raise ValueError("STALE_OBSERVATION: camera capture timestamp is stale")
         frame = dict(
             image=image,
-            jpeg=jpeg,
             frame_id=data["frame_id"],
             camera_key=data["camera_key"],
             captured_at=stamp,
@@ -188,7 +198,7 @@ class VlmDetector:
                                 "type": "image_url",
                                 "image_url": {
                                     "url": "data:image/jpeg;base64,"
-                                    + base64.b64encode(frame["jpeg"]).decode()
+                                    + jpeg_payload(frame["image"])
                                 },
                             },
                         ],
@@ -263,7 +273,7 @@ class VlmDetector:
                             type="image_url",
                             image_url=dict(
                                 url="data:image/jpeg;base64,"
-                                + base64.b64encode(frame["jpeg"]).decode()
+                                + jpeg_payload(frame["image"])
                             ),
                         ),
                     ],
@@ -487,3 +497,10 @@ def validate_detection(detection, frame, min_confidence):
         raise ValueError("不支持的识别抓取几何类型")
     corners = ordered_rectangle(detection.get("top_corners_px"), width, height)
     return {**detection, "grasp_geometry": geometry, "top_corners_px": corners.tolist()}
+
+
+def jpeg_payload(image):
+    ok, encoded = cv2.imencode(".jpg", image)
+    if not ok:
+        raise ValueError("INVALID_OBSERVATION: cannot encode VLM input")
+    return base64.b64encode(encoded).decode("ascii")

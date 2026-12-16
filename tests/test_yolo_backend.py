@@ -38,16 +38,20 @@ class BackendTests(unittest.TestCase):
 
 class CaptureClockTests(unittest.TestCase):
     def frame(self, stamp=1000.01, uncertainty=.02):
-        import cv2,base64
-        jpeg=cv2.imencode('.jpg',np.zeros((12,16,3),np.uint8))[1].tobytes()
-        return {'age_s':0.,'camera_key':'fixture','mime_type':'image/jpeg',
-                'jpeg_base64':base64.b64encode(jpeg).decode(),'captured_at_unix_s':stamp,
-                'timestamp_uncertainty_s':uncertainty,'frame_id':'1'}
+        import base64
+        sec=int(stamp)
+        meta=dict(header=dict(frame_id="optical",stamp=dict(sec=sec,nanosec=round((stamp-sec)*1e9))),
+                  width=16,height=12)
+        return dict(sensor_id="fixture", sample_id="sample", calibration_revision="fixture",
+                    images=dict(rgb=dict(**meta,encoding="rgb8",step=48,
+                                         data=base64.b64encode(bytes(12*48)).decode())),
+                    camera_info=dict(**meta,k=[16,0,8,0,16,6,0,0,1]),
+                    timestamp_uncertainty_s=uncertainty,age_s=0.,depth_valid=False)
 
     def capture(self, frame):
         from unittest.mock import Mock
         from rbnx_object_detect_for_arm.vision import Camera
-        client=Mock();client.call.return_value=frame
+        client=Mock(camera_protocol="standard");client.call.return_value=frame
         camera=Camera({'camera_max_frame_age_s':3.,'camera_clock_skew_tolerance_s':0.},client)
         with patch('rbnx_object_detect_for_arm.vision.time.time',return_value=1000.):
             return camera.capture({'camera_key':'fixture','image_size':[16,12]})

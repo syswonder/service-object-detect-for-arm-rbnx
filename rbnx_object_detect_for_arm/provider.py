@@ -1,5 +1,6 @@
 """Package-local lifecycle entry; no sibling workspace imports."""
 
+import asyncio
 import importlib
 import json
 from pathlib import Path
@@ -25,6 +26,15 @@ def initialize(config):
             for group, key in {"camera": "camera_provider_id"}.items()
         }
         client = AtlasClient(provider, bindings)
+        client.camera_protocol = config.get("camera_protocol", "standard")
+        if client.camera_protocol not in ("standard", "snapshot", "snapshot_grpc", "ros2"):
+            raise ValueError("INVALID_CONFIG: unsupported camera protocol")
+        client.optical_frame_id = config.get("optical_frame_id", "")
+        client.camera_revision = config.get("camera_revision", "")
+        if client.camera_protocol in ("snapshot", "snapshot_grpc", "ros2"):
+            if not all(isinstance(v, str) and v.strip() for v in
+                       (client.optical_frame_id, client.camera_revision)):
+                raise ValueError("INVALID_CONFIG: RGB requires optical_frame_id and camera_revision")
         component = ObjectDetectionForArm(config, client)
         return Ok()
     except Exception as error:
@@ -58,34 +68,50 @@ def dispatch(tool, request):
 TOOLS = {
     "detect": (
         "Exchange",
-        "Locate a described target in a fresh configured camera frame. request_json: object_description, calibration, require_3d, not_before. Read-only; no robot movement.",
+        "Locate a described target in a fresh configured camera frame. object_description, calibration, require_3d, not_before. Read-only; no robot movement.",
     ),
     "verify": (
         "Exchange",
-        "Read fresh visual holding/position evidence. request_json contains object_description and, for RGB-D, expected_position_m. Does not move or operate the tool.",
+        "Read fresh visual holding/position evidence. Inputs include object_description and, for RGB-D, expected_position_m. Does not move or operate the tool.",
     ),
 }
 
 
-def register(tool, message, description):
-    types = importlib.import_module("pick_pilot_mcp")
-    response_type = getattr(types, message + "_Response")
+TYPES = {"detect_object":"DetectObject","verify":"Verify"}
+CANONICAL = {"detect": "detect_object", "plan": "grasp_request"}
+
+
+def register(tool, description):
+    from .protocol import invoke
+    method = CANONICAL.get(tool, tool)
+    types = importlib.import_module("object_observation_mcp")
+    response = getattr(types, TYPES[method] + "_Response")
 
     async def handler(request):
-        return await respond(response_type, dispatch, tool, request)
+        try:
+            result = await asyncio.to_thread(invoke, component, tool, request.to_dict())
+            return response.from_dict({**result, "ok": True})
+        except Exception as exc:
+            code = str(exc).partition(":")[0]
+            return response(ok=False, error_code=code if code.isupper() else "SERVICE_ERROR", message=str(exc))
 
-    handler.__name__ = tool
-    handler.__annotations__ = {
-        "request": getattr(types, message + "_Request"),
-        "return": response_type,
-    }
-    provider.mcp(
-        "robonix/service/perception/object_detect_for_arm" + "/" + tool, description=description
-    )(handler)
+    handler.__name__ = method
+    handler.__annotations__ = {"request": getattr(types, TYPES[method] + "_Request"), "return": response}
+    provider.mcp("robonix/service/perception/object_detect/" + method, description=description)(handler)
+
+    if method != tool:
+        legacy = importlib.import_module("pick_pilot_mcp")
+
+        async def compat(request):
+            return await respond(legacy.Exchange_Response, dispatch, tool, request)
+
+        compat.__name__ = tool
+        compat.__annotations__ = {"request": legacy.Exchange_Request, "return": legacy.Exchange_Response}
+        provider.mcp("robonix/service/perception/object_detect_for_arm/" + tool, description=description)(compat)
 
 
-for name, (message, description) in TOOLS.items():
-    register(name, message, description)
+for name, (_, description) in TOOLS.items():
+    register(name, description)
 
 if __name__ == "__main__":
     provider.run()

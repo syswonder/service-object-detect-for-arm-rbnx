@@ -27,7 +27,7 @@ class ObjectDetectionForArm:
         )
         self.minimum = bounded(config["min_confidence"], 0, 1, "min_confidence")
         self.camera_id = config["camera_provider_id"]
-        backend = config["backend"]
+        backend = self.backend = config["backend"]
         if backend == "vlm":
             self.detector = VlmDetector(config)
         elif backend == "color":
