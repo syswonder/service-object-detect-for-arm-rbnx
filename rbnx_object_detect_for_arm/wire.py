@@ -147,6 +147,13 @@ class AtlasClient:
                         item.text for item in reply.content if hasattr(item, "text")
                     )
                 )
+            elif (
+                isinstance(response, dict)
+                and response.keys() == {"result"}
+                and isinstance(response["result"], dict)
+            ):
+                # FastMCP wraps structured replies as {"result": ...}.
+                response = response["result"]
             if not response.get("ok", True):
                 # Preserve machine-readable semantic codes across service hops.
                 raise ValueError(response["message"])
